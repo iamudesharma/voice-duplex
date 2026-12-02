@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Voice Duplex · Local call</title>
+  <link rel="stylesheet" href="/call/style.css">
+  <script src="/call/client.js" type="module"></script>
+</head>
+<body data-call-mode="__CALL_MODE__">
+  <main>
+    <header class="masthead">
+      <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Voice Duplex</div>
+      <div class="connection"><span id="status-light" aria-hidden="true"></span><span id="status" role="status">Ready to call</span></div>
+    </header>
+    <div class="page-title">
+      <h1>Local voice call</h1>
+      <p>Speak into your microphone and hear the model reply. Use headphones when testing interruptions.</p>
+    </div>
+    <div class="workspace">
+      <section class="call" aria-labelledby="call-heading">
+        <h2 id="call-heading">Call controls</h2>
+        <label for="provider">Voice model</label>
+        <select id="provider">
+          <option value="haru">Haru Q4_K · Native full duplex</option>
+          <option value="local_models">Local cascade · STT, LLM, TTS</option>
+        </select>
+        <p id="mode-hint" class="hint">Haru listens while it speaks and decides when to yield. Its replies can be garbled on this Mac.</p>
+        <div class="meters">
+          <div class="meter-row"><span>Microphone</span><meter id="input" min="0" max="1" value="0" aria-label="Microphone level"></meter></div>
+          <div class="meter-row"><span>Reply audio</span><meter id="output" min="0" max="1" value="0" aria-label="Reply audio level"></meter></div>
+        </div>
+        <div class="actions">
+          <button type="button" id="call" class="primary">Start call</button>
+          <button type="button" id="mute" disabled aria-pressed="false">Mute mic</button>
+          <button type="button" id="interrupt" disabled>Stop playback</button>
+        </div>
+        <p id="feedback" class="feedback" role="status"></p>
+        <details>
+          <summary>Connection settings</summary>
+          <label for="api-key">Development API key</label>
+          <input id="api-key" type="password" autocomplete="off" placeholder="Use default dev key">
+        </details>
+      </section>
+      <section class="transcript" aria-labelledby="transcript-heading">
+        <div class="transcript-head"><h2 id="transcript-heading">Transcript</h2><button type="button" id="clear" disabled>Clear</button></div>
+        <div id="transcript" class="log" role="log" aria-live="polite" aria-relevant="additions text" tabindex="0">
+          <p class="empty">Spoken text appears here during the call.</p>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
