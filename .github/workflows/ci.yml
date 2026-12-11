@@ -10,10 +10,23 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: voice-duplex
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: voice-duplex
+      - uses: actions/checkout@v4
+        with:
+          repository: iamudesharma/relay-db
+          ref: 948295d10b1b2075e3a2f338574b7aa652d726ea
+          path: relay-db
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: voice-duplex
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy

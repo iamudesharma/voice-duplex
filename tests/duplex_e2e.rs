@@ -23,7 +23,12 @@ use voice_duplex::server::build_router;
 
 #[tokio::test]
 async fn mock_provider_streams_audio_and_supports_barge_in() {
-    let config = Arc::new(test_config());
+    let mut config = test_config();
+    // The client must have time to observe response.created and interrupt
+    // while the mock response is still playing, including on Linux loopback.
+    config.mock.frame_duration_ms = 100;
+    config.store.database_url = std::env::var("VOICE_DUPLEX_TEST_DATABASE_URL").ok();
+    let config = Arc::new(config);
     let metrics = Arc::new(Metrics::default());
     let app = build_router(config, metrics);
     let api_key = "test-api-key-123456";
@@ -116,17 +121,27 @@ async fn mock_provider_streams_audio_and_supports_barge_in() {
     })
     .await
     .unwrap();
-    assert!(matches!(
-        second,
-        ServerMessage::ResponseCreated { generation, .. } if generation > first_generation
-    ));
+    let ServerMessage::ResponseCreated {
+        generation: second_generation,
+        ..
+    } = second
+    else {
+        unreachable!()
+    };
+    assert!(second_generation > first_generation);
 
     websocket
         .send(Message::Binary(audio_frame(5)))
         .await
         .unwrap();
     let cleared = collect_until_json(&mut websocket, |message| {
-        matches!(message, ServerMessage::AudioCleared { .. })
+        assert!(
+            !matches!(message, ServerMessage::ResponseDone { generation, status, .. }
+                if *generation == second_generation && status == "completed"),
+            "mock playback ended before the barge-in reached the active generation"
+        );
+        matches!(message, ServerMessage::AudioCleared { generation, .. }
+            if *generation == second_generation)
     })
     .await
     .unwrap();
@@ -159,7 +174,9 @@ async fn mock_provider_streams_audio_and_supports_barge_in() {
 
 #[tokio::test]
 async fn concurrent_mock_sessions_are_isolated() {
-    let app = build_router(Arc::new(test_config()), Arc::new(Metrics::default()));
+    let mut config = test_config();
+    config.store.database_url = std::env::var("VOICE_DUPLEX_TEST_DATABASE_URL").ok();
+    let app = build_router(Arc::new(config), Arc::new(Metrics::default()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server_app = app.clone();
@@ -198,6 +215,11 @@ async fn concurrent_mock_sessions_are_isolated() {
             ))
             .await
             .unwrap();
+        collect_until_json(&mut websocket, |event| {
+            matches!(event, ServerMessage::SessionReady { .. })
+        })
+        .await
+        .expect("ready before streaming");
         websocket
             .send(Message::Binary(audio_frame(1)))
             .await
@@ -550,7 +572,9 @@ async fn rejected_tool_calls_are_not_executed() {
 
 #[tokio::test]
 async fn sessions_resume_with_a_signed_resume_token() {
-    let app = build_router(Arc::new(test_config()), Arc::new(Metrics::default()));
+    let mut config = test_config();
+    config.store.database_url = std::env::var("VOICE_DUPLEX_TEST_DATABASE_URL").ok();
+    let app = build_router(Arc::new(config), Arc::new(Metrics::default()));
     let response = app
         .clone()
         .oneshot(

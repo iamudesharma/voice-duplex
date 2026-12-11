@@ -239,6 +239,12 @@ pub enum ClientMessage {
         #[serde(default)]
         capabilities: Vec<String>,
     },
+    #[serde(rename = "playback.ack")]
+    PlaybackAck {
+        generation: u64,
+        response_id: String,
+        played_ms: u32,
+    },
     #[serde(rename = "vad.speech_started")]
     VadSpeechStarted,
     #[serde(rename = "vad.speech_ended")]
@@ -334,6 +340,8 @@ pub enum ServerMessage {
         capabilities: Vec<String>,
         #[serde(default)]
         transcript_storage: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        playback_cursor: Option<crate::store::PlaybackCursor>,
     },
     #[serde(rename = "session.ready")]
     SessionReady { session_id: String },

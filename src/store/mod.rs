@@ -1,12 +1,14 @@
 //! Durable voice state behind one boundary.
 //!
 //! Production uses Postgres, tests and single-node development use SQLite (or
-//! the in-memory implementation), and the orchestration layer only sees the
-//! trait. SQL is intentionally not shared between backends: placeholders,
+//! the in-memory implementation). RelayDB provides scoped remote durability.
+//! The orchestration layer only sees the trait. SQL is intentionally not shared between backends: placeholders,
 //! types and upsert syntax differ.
 
 mod memory;
 mod postgres;
+#[cfg(feature = "relaydb")]
+mod relaydb;
 mod sqlite;
 
 use async_trait::async_trait;
@@ -17,6 +19,8 @@ use crate::protocol::{ProviderKind, SessionSpec, TranscriptRole};
 
 pub use memory::MemoryVoiceStore;
 pub use postgres::PostgresVoiceStore;
+#[cfg(feature = "relaydb")]
+pub use relaydb::RelayDBVoiceStore;
 pub use sqlite::SqliteVoiceStore;
 
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +29,9 @@ pub enum StoreError {
     Unavailable(String),
     #[error("voice store operation failed: {0}")]
     Operation(String),
+    #[cfg(feature = "relaydb")]
+    #[error("voice store operation failed: RATE_LIMITED")]
+    RateLimited { retry_after_ms: Option<u64> },
 }
 
 impl From<sqlx::Error> for StoreError {
@@ -75,7 +82,7 @@ impl SessionStatus {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredSession {
     pub session_id: String,
     pub principal: String,
@@ -93,7 +100,7 @@ pub struct StoredSession {
     pub ended_reason: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredTicket {
     pub jti: String,
     pub session_id: String,
@@ -110,7 +117,7 @@ pub enum TicketOutcome {
     Unknown,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredToolCall {
     pub session_id: String,
     pub call_id: String,
@@ -120,7 +127,7 @@ pub struct StoredToolCall {
     pub created_at_ms: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TranscriptRow {
     pub session_id: String,
     pub generation: u64,
@@ -134,7 +141,7 @@ pub struct TranscriptRow {
 /// One metered dimension for a session. Missing dimensions are zero; the row is
 /// keyed by `(tenant, session_id, generation, provider, model)` plus `ts_ms` so
 /// reconnects cannot double-bill a generation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UsageEvent {
     pub tenant: String,
     pub session_id: String,
@@ -183,8 +190,35 @@ pub struct UsageTotals {
     pub events: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlaybackCursor {
+    pub generation: u64,
+    pub response_id: String,
+    pub played_ms: u32,
+}
+
+#[derive(Debug)]
+pub enum TurnTransition {
+    Interrupt(u64),
+    Advance(u64),
+    Playback(PlaybackCursor),
+}
+
 #[async_trait]
 pub trait VoiceStore: Send + Sync {
+    async fn playback_cursor(&self, _session: &str) -> Result<Option<PlaybackCursor>, StoreError> {
+        Ok(None)
+    }
+
+    async fn open_turn_stream(
+        &self,
+        _session: &str,
+        _conversation: &str,
+        _ttl: u64,
+    ) -> Result<Option<tokio::sync::mpsc::Sender<TurnTransition>>, StoreError> {
+        Ok(None)
+    }
+
     fn backend(&self) -> &'static str;
 
     /// Creates the schema if needed. Implementations call this lazily, so
@@ -235,6 +269,10 @@ pub trait VoiceStore: Send + Sync {
 
     async fn consume_ticket(&self, jti: &str, now_ms: u64) -> Result<TicketOutcome, StoreError>;
 
+    async fn expire_transcripts(&self, _before_ms: u64) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     async fn append_transcript(&self, row: &TranscriptRow) -> Result<(), StoreError>;
 
     /// Inserts a running tool call. Returns false when `(session, call)` was
@@ -267,6 +305,10 @@ pub fn from_config(config: &StoreConfig) -> Result<std::sync::Arc<dyn VoiceStore
     let Some(url) = config.database_url.as_deref() else {
         return Ok(std::sync::Arc::new(MemoryVoiceStore::new()));
     };
+    #[cfg(feature = "relaydb")]
+    if let Some(addr) = url.strip_prefix("relaydb://") {
+        return Ok(std::sync::Arc::new(RelayDBVoiceStore::from_env(addr)?));
+    }
     if url.starts_with("sqlite:") {
         return Ok(std::sync::Arc::new(SqliteVoiceStore::new(
             url,

@@ -261,3 +261,132 @@ fn unsupported_database_urls_are_rejected() {
     };
     assert!(matches!(error, StoreError::Unavailable(_)));
 }
+
+#[cfg(feature = "relaydb")]
+#[tokio::test]
+#[ignore = "requires an empty, tenant-scoped RelayDB test partition"]
+async fn relaydb_store_satisfies_the_contract() {
+    let addr = std::env::var("VOICE_DUPLEX_TEST_RELAYDB_ADDR").expect("RelayDB test address");
+    let store = voice_duplex::store::RelayDBVoiceStore::from_env(&addr).unwrap();
+    contract(Arc::new(store)).await;
+}
+
+#[cfg(feature = "relaydb")]
+fn relay_store() -> voice_duplex::store::RelayDBVoiceStore {
+    voice_duplex::store::RelayDBVoiceStore::from_env(
+        &std::env::var("VOICE_DUPLEX_TEST_RELAYDB_ADDR").unwrap(),
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "relaydb")]
+#[tokio::test]
+#[ignore = "requires a persisted test partition and an isolated RelayDB service"]
+async fn relaydb_recovered_contract_state() {
+    let store = relay_store();
+    assert_eq!(
+        store.get_session("s1").await.unwrap().unwrap().status,
+        SessionStatus::Ended
+    );
+    assert_eq!(
+        store.consume_ticket("ticket-1", 2000).await.unwrap(),
+        TicketOutcome::Replayed
+    );
+    assert_eq!(
+        store.usage_totals("test", "s1").await.unwrap().session_ms,
+        1500
+    );
+    let first = store
+        .open_turn_stream("s1", "historical-call", 120)
+        .await
+        .unwrap()
+        .unwrap();
+    let replacement = store
+        .open_turn_stream("s1", "historical-call", 120)
+        .await
+        .unwrap()
+        .unwrap();
+    first
+        .send(voice_duplex::store::TurnTransition::Interrupt(1))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(4), first.closed())
+        .await
+        .expect("replaced writer must lose its fence");
+    assert!(!replacement.is_closed());
+    replacement
+        .send(voice_duplex::store::TurnTransition::Playback(
+            voice_duplex::store::PlaybackCursor {
+                response_id: "heard-2".into(),
+                generation: 2,
+                played_ms: 320,
+            },
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(cursor) = store.playback_cursor("s1").await.unwrap() {
+                assert_eq!(
+                    (cursor.response_id.as_str(), cursor.played_ms),
+                    ("heard-2", 320)
+                );
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("durable playback cursor");
+
+    let mut foreign = session("foreign");
+    foreign.tenant = "different".into();
+    assert!(store.create_session(&foreign).await.is_err());
+    assert!(store.get_session("foreign").await.unwrap().is_none());
+    let claim = voice_duplex::store::StoredToolCall {
+        session_id: "s1".into(),
+        call_id: "retry".into(),
+        name: "lookup".into(),
+        status: "running".into(),
+        output: None,
+        created_at_ms: 0,
+    };
+    let (a, b) = tokio::join!(store.begin_tool_call(&claim), store.begin_tool_call(&claim));
+    assert_ne!(a.unwrap(), b.unwrap());
+    store
+        .complete_tool_call("s1", "retry", "complete", &serde_json::json!({"ok":true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_tool_call("s1", "retry")
+            .await
+            .unwrap()
+            .unwrap()
+            .output,
+        Some(serde_json::json!({"ok":true}))
+    );
+}
+
+#[cfg(feature = "relaydb")]
+#[tokio::test]
+#[ignore = "requires a persisted test partition and an isolated RelayDB service"]
+async fn relaydb_rejects_revoked_credential() {
+    assert!(relay_store().get_session("s1").await.is_err());
+}
+
+#[cfg(feature = "relaydb")]
+#[tokio::test]
+#[ignore = "uses a second independently authorized partition"]
+async fn independent_tenant_cannot_read_primary_session() {
+    let store = relay_store();
+    assert!(store.get_session("s1").await.unwrap().is_none());
+    let mut other = session("s1");
+    other.tenant = "other".into();
+    other.model = "different".into();
+    store.create_session(&other).await.unwrap();
+    assert_eq!(
+        store.get_session("s1").await.unwrap().unwrap().model,
+        "different"
+    );
+}

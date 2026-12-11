@@ -1,13 +1,45 @@
+x-build: &voice-build
+  context: .
+  additional_contexts:
+    relaydb_source: ${RELAYDB_SOURCE:-../relay-db}
+
 services:
+  relaydb:
+    build:
+      <<: *voice-build
+      target: relaydb
+    environment:
+      VOICE_DUPLEX_RELAYDB_TENANT: ${VOICE_DUPLEX_RELAYDB_TENANT:-default}
+    ports:
+      - "${VOICE_DUPLEX_BIND:-127.0.0.1}:${VOICE_DUPLEX_PORT:-8080}:8080"
+    volumes:
+      - relaydb-data:/var/lib/relaydb
+      - relaydb-credentials:/run/relaydb-credentials
+    restart: unless-stopped
+
   voice-duplex:
     build:
-      context: .
-      dockerfile: Dockerfile
+      <<: *voice-build
+      target: runtime
+    depends_on:
+      relaydb:
+        condition: service_healthy
+        restart: true
+    network_mode: service:relaydb
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       VOICE_DUPLEX_HOST: 0.0.0.0
       VOICE_DUPLEX_PORT: 8080
-    ports:
-      - "8080:8080"
+      VOICE_DUPLEX_DATABASE_URL: relaydb://127.0.0.1:7400
+      VOICE_DUPLEX_RELAYDB_TENANT: ${VOICE_DUPLEX_RELAYDB_TENANT:-default}
+      VOICE_DUPLEX_RELAYDB_PARTITION: default
+      VOICE_DUPLEX_RELAYDB_CREDENTIAL_FILE: /run/relaydb-credentials/voice.json
+    volumes:
+      - relaydb-credentials:/run/relaydb-credentials:ro
     restart: unless-stopped
+
+volumes:
+  relaydb-data:
+  relaydb-credentials:
