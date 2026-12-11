@@ -1063,16 +1063,16 @@ impl AppConfig {
                 "transcript retention must be greater than zero".to_owned(),
             ));
         }
-        if let Some(url) = self.store.database_url.as_deref() {
-            if !(url.starts_with("sqlite:")
+        if let Some(url) = self.store.database_url.as_deref()
+            && !(url.starts_with("sqlite:")
                 || url.starts_with("postgres://")
-                || url.starts_with("postgresql://"))
-            {
-                return Err(AppError::BadRequest(
-                    "VOICE_DUPLEX_DATABASE_URL must use sqlite:, postgres:// or postgresql://"
-                        .to_owned(),
-                ));
-            }
+                || url.starts_with("postgresql://")
+                || (cfg!(feature = "relaydb") && url.starts_with("relaydb://")))
+        {
+            return Err(AppError::BadRequest(
+                "VOICE_DUPLEX_DATABASE_URL must use sqlite:, postgres://, postgresql:// or an enabled relaydb:// backend"
+                    .to_owned(),
+            ));
         }
         if self.store.max_connections == 0 {
             return Err(AppError::BadRequest(

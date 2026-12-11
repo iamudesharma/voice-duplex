@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -14,18 +15,22 @@ use crate::error::AppError;
 use crate::metrics::Metrics;
 use crate::model::{ModelEvent, VoiceModelHandle, connect};
 use crate::protocol::{
-    AudioChunk, ClientMessage, PROTOCOL_VERSION, ServerMessage, TranscriptRole, now_ms,
+    AUDIO_HEADER_LEN, AudioChunk, ClientMessage, PROTOCOL_VERSION, ServerMessage, TranscriptRole,
+    now_ms,
 };
 use crate::security::{TicketClaims, audit_event};
 use crate::service::ServiceContext;
 use crate::session::{SequenceDecision, SessionState};
-use crate::store::{SessionStatus, TranscriptRow, UsageEvent};
+use crate::store::{PlaybackCursor, SessionStatus, TranscriptRow, TurnTransition, UsageEvent};
 use crate::tools::{ToolOutput, ToolRegistry};
 use crate::transcripts::TranscriptEvent;
 
 enum Outbound {
     Json(ServerMessage),
-    Audio(Bytes),
+    Audio {
+        frame: Bytes,
+        written_pcm: Option<Arc<AtomicU64>>,
+    },
     Pong(Bytes),
     Close(u16, String),
 }
@@ -102,6 +107,7 @@ pub async fn run_session(
                 &claims,
                 &session_id,
                 started_at,
+                true,
                 false,
                 false,
                 false,
@@ -131,6 +137,7 @@ pub async fn run_session(
                 &claims,
                 &session_id,
                 started_at,
+                true,
                 false,
                 false,
                 false,
@@ -161,6 +168,49 @@ pub async fn run_session(
         );
     }
 
+    let session_duration = if spec.turn_detection == crate::protocol::TurnDetection::Continuous {
+        config
+            .limits
+            .max_session_duration
+            .min(Duration::from_secs(crate::model::HARU_MAX_SESSION_SECONDS))
+    } else {
+        config.limits.max_session_duration
+    };
+    // Claim the durable turn epoch before accepting media for this attachment.
+    let attached = async {
+        let turns = context
+            .store
+            .open_turn_stream(
+                &session_id,
+                spec.context_id.as_deref().unwrap_or(&session_id),
+                session_duration.as_secs(),
+            )
+            .await?;
+        let playback_cursor = if turns.is_some() {
+            context.store.playback_cursor(&session_id).await?
+        } else {
+            None
+        };
+        Ok::<_, AppError>((turns, playback_cursor))
+    }
+    .await;
+    let (turns, playback_cursor) = match attached {
+        Ok(attached) => attached,
+        Err(err) => {
+            finish_session(
+                outbound_tx,
+                writer_task,
+                Some(connected.handle),
+                Err(err),
+                &metrics,
+                &session_id,
+                &request_id,
+            )
+            .await;
+            return Err(AppError::Closed);
+        }
+    };
+
     enqueue_json(
         &outbound_tx,
         ServerMessage::SessionCreated {
@@ -173,6 +223,7 @@ pub async fn run_session(
             request_id: Some(request_id.clone()),
             capabilities: crate::capabilities::names_for(effective_provider),
             transcript_storage,
+            playback_cursor,
         },
     )?;
     let mut model = connected.handle;
@@ -213,6 +264,10 @@ pub async fn run_session(
     let mut provider_ready = false;
     let mut input_speech_active = false;
     let mut output_sequence = 0u32;
+    let mut playback: Option<(PlaybackCursor, Arc<AtomicU64>)> = None;
+    let mut completed_generation = None;
+    let output_bytes_per_second =
+        u64::from(spec.audio.channels) * 2 * u64::from(spec.audio.output_sample_rate);
     let mut response_started_at: Option<Instant> = None;
     let mut greeting_sent = false;
     let mut resumed = false;
@@ -227,14 +282,6 @@ pub async fn run_session(
     let mut drain_deadline: Option<Instant> = None;
     let mut usage = SessionUsage::default();
 
-    let session_duration = if spec.turn_detection == crate::protocol::TurnDetection::Continuous {
-        config
-            .limits
-            .max_session_duration
-            .min(Duration::from_secs(crate::model::HARU_MAX_SESSION_SECONDS))
-    } else {
-        config.limits.max_session_duration
-    };
     let session_deadline = sleep(session_duration);
     tokio::pin!(session_deadline);
     let start_deadline = sleep(config.limits.start_timeout);
@@ -244,6 +291,13 @@ pub async fn run_session(
 
     let outcome = loop {
         tokio::select! {
+            _ = async {
+                if let Some(turns) = &turns {
+                    turns.closed().await;
+                }
+            }, if turns.is_some() => {
+                break Err(AppError::Unavailable("durable voice session lost its fence".into()));
+            }
             incoming = stream.next() => {
                 let Some(incoming) = incoming else {
                     break Ok(());
@@ -363,6 +417,7 @@ pub async fn run_session(
                                     &model,
                                     &outbound_tx,
                                     &metrics,
+                                    turns.as_ref(),
                                 ) {
                                     break Err(err);
                                 }
@@ -428,6 +483,7 @@ pub async fn run_session(
                                         &model,
                                         &outbound_tx,
                                         &metrics,
+                                        turns.as_ref(),
                                     ) {
                                         break Err(err);
                                     }
@@ -464,6 +520,7 @@ pub async fn run_session(
                                     &model,
                                     &outbound_tx,
                                     &metrics,
+                                    turns.as_ref(),
                                 ) {
                                     break Err(err);
                                 }
@@ -529,6 +586,28 @@ pub async fn run_session(
                                         &pending.name,
                                         "tool call was rejected",
                                     );
+                                }
+                            }
+                            ClientMessage::PlaybackAck { generation, response_id, played_ms } => {
+                                let Some((cursor, written_pcm)) = playback.as_mut() else {
+                                    continue;
+                                };
+                                let written_ms = written_pcm.load(Ordering::Relaxed)
+                                    .saturating_mul(1_000) / output_bytes_per_second.max(1);
+                                if cursor.generation == generation
+                                    && cursor.response_id == response_id
+                                    && (state.generation_for(Some(&response_id)) == Some(generation)
+                                        || completed_generation == Some(generation))
+                                    && played_ms > cursor.played_ms
+                                    && u64::from(played_ms) <= written_ms
+                                {
+                                    cursor.played_ms = played_ms;
+                                    if let Err(err) = queue_turn_transition(
+                                        turns.as_ref(),
+                                        TurnTransition::Playback(cursor.clone()),
+                                    ) {
+                                        break Err(err);
+                                    }
                                 }
                             }
                             ClientMessage::SessionEnd => {
@@ -608,6 +687,7 @@ pub async fn run_session(
                             &model,
                             &outbound_tx,
                             &metrics,
+                            turns.as_ref(),
                         ) {
                             break Err(err);
                         }
@@ -639,6 +719,7 @@ pub async fn run_session(
                                 &model,
                                 &outbound_tx,
                                 &metrics,
+                                turns.as_ref(),
                             ) {
                                 break Err(err);
                             }
@@ -655,7 +736,23 @@ pub async fn run_session(
                         }
                         tool_calls_this_turn = 0;
                         let (generation, replaced) = state.begin_response(response_id.clone());
+                        if turns.is_some()
+                            && playback.as_ref().is_none_or(|(cursor, _)| cursor.generation != generation)
+                        {
+                            playback = Some((PlaybackCursor {
+                                generation,
+                                response_id: response_id.clone(),
+                                played_ms: 0,
+                            }, Arc::new(AtomicU64::new(0))));
+                            completed_generation = None;
+                        }
                         if let Some(old) = replaced {
+                            if let Err(err) = queue_turn_transition(
+                                turns.as_ref(),
+                                TurnTransition::Interrupt(old.generation),
+                            ) {
+                                break Err(err);
+                            }
                             metrics.interruption();
                             if let Err(err) = enqueue_json(
                                 &outbound_tx,
@@ -696,9 +793,12 @@ pub async fn run_session(
                         )
                         .encode();
                         output_sequence = output_sequence.wrapping_add(1);
+                        let written_pcm = playback.as_ref().map(|(_, written_pcm)| {
+                            Arc::clone(written_pcm)
+                        });
                         match timeout(
                             Duration::from_millis(250),
-                            outbound_tx.send(Outbound::Audio(frame)),
+                            outbound_tx.send(Outbound::Audio { frame, written_pcm }),
                         )
                         .await
                         {
@@ -800,6 +900,13 @@ pub async fn run_session(
                     }
                     ModelEvent::ResponseDone { response_id, status } => {
                         if let Some(generation) = state.finish_response(&response_id) {
+                            completed_generation = Some(generation);
+                            if let Err(err) = queue_turn_transition(
+                                turns.as_ref(),
+                                TurnTransition::Advance(generation),
+                            ) {
+                                break Err(err);
+                            }
                             response_started_at = None;
                             if let Err(err) = enqueue_json(
                                 &outbound_tx,
@@ -1078,6 +1185,7 @@ pub async fn run_session(
         &claims,
         &session_id,
         started_at,
+        turns.as_ref().is_none_or(|turns| !turns.is_closed()),
         succeeded,
         resumed,
         explicit_end,
@@ -1095,6 +1203,7 @@ async fn cleanup_session(
     claims: &TicketClaims,
     session_id: &str,
     started_at: Instant,
+    owns_session: bool,
     succeeded: bool,
     resumed: bool,
     explicit_end: bool,
@@ -1119,10 +1228,12 @@ async fn cleanup_session(
     } else {
         (SessionStatus::Draining, "awaiting_resume")
     };
-    if let Err(err) = context
-        .store
-        .finish_session(session_id, status, reason, ended_at)
-        .await
+    // A rejected durable worker may have been replaced by a reconnect.
+    if owns_session
+        && let Err(err) = context
+            .store
+            .finish_session(session_id, status, reason, ended_at)
+            .await
     {
         tracing::error!(session_id = %session_id, error = %err, "session end not persisted");
     }
@@ -1149,7 +1260,9 @@ async fn cleanup_session(
     context
         .quotas
         .record_session_end(&claims.tenant, &claims.sub, started_at.elapsed().as_secs());
-    context.registry.remove(session_id);
+    if owns_session {
+        context.registry.remove(session_id);
+    }
     audit_event(
         "session.ended",
         if succeeded { "allow" } else { "error" },
@@ -1261,6 +1374,7 @@ fn interrupt_active(
     model: &VoiceModelHandle,
     outbound: &mpsc::Sender<Outbound>,
     metrics: &Metrics,
+    turns: Option<&mpsc::Sender<TurnTransition>>,
 ) -> Result<(), AppError> {
     let Some(active) = state.interrupt() else {
         return Ok(());
@@ -1275,7 +1389,20 @@ fn interrupt_active(
     )?;
     model
         .interrupt(active.generation, Some(active.response_id))
-        .map_err(|err| AppError::Provider(err.message))
+        .map_err(|err| AppError::Provider(err.message))?;
+    queue_turn_transition(turns, TurnTransition::Interrupt(active.generation))
+}
+
+fn queue_turn_transition(
+    turns: Option<&mpsc::Sender<TurnTransition>>,
+    transition: TurnTransition,
+) -> Result<(), AppError> {
+    if let Some(turns) = turns {
+        turns.try_send(transition).map_err(|_| {
+            AppError::Unavailable("durable voice transition queue unavailable".into())
+        })?;
+    }
+    Ok(())
 }
 
 fn enqueue_json(outbound: &mpsc::Sender<Outbound>, message: ServerMessage) -> Result<(), AppError> {
@@ -1307,6 +1434,7 @@ async fn writer_loop(
         let Some(item) = item else {
             break;
         };
+        let mut written_audio = None;
         let (message, close_after_send) = match item {
             Outbound::Json(message) => (
                 Message::Text(
@@ -1316,7 +1444,11 @@ async fn writer_loop(
                 ),
                 false,
             ),
-            Outbound::Audio(frame) => (Message::Binary(frame), false),
+            Outbound::Audio { frame, written_pcm } => {
+                written_audio =
+                    written_pcm.map(|written_pcm| (written_pcm, frame.len() - AUDIO_HEADER_LEN));
+                (Message::Binary(frame), false)
+            }
             Outbound::Pong(payload) => (Message::Pong(payload), false),
             Outbound::Close(code, reason) => (
                 Message::Close(Some(CloseFrame {
@@ -1329,6 +1461,9 @@ async fn writer_loop(
         if let Err(err) = sink.send(message).await {
             let _ = error_tx.send(err.to_string());
             return;
+        }
+        if let Some((written_pcm, bytes)) = written_audio {
+            written_pcm.fetch_add(bytes as u64, Ordering::Relaxed);
         }
         if close_after_send {
             let _ = sink.flush().await;

@@ -226,6 +226,16 @@ impl ServiceContext {
                         tracing::error!(%error, "session expiry sweep failed");
                     }
                 }
+                let cutoff = ServiceContext::unix_ms().saturating_sub(
+                    context
+                        .config
+                        .transcripts
+                        .retention_days
+                        .saturating_mul(86_400_000),
+                );
+                if let Err(error) = context.store.expire_transcripts(cutoff).await {
+                    tracing::error!(%error, "durable transcript expiry failed");
+                }
                 if !context.transcripts.enabled() {
                     continue;
                 }

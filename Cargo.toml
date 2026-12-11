@@ -6,7 +6,12 @@ rust-version = "1.88"
 description = "Production-oriented full-duplex voice streaming service"
 license = "MIT"
 
+[features]
+relaydb = ["dep:relay-client", "dep:relay-core"]
+
 [dependencies]
+relay-client = { path = "../relay-db/crates/relay-client", default-features = false, optional = true }
+relay-core = { path = "../relay-db/crates/relay-core", default-features = false, optional = true }
 axum = { version = "0.8.4", features = ["ws"] }
 base64 = "0.22.1"
 bytes = "1.10.1"
